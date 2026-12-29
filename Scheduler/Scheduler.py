@@ -139,7 +139,11 @@ class AdaptiveDistributor:
                 if not self.pending_segments:
                     return result
 
-                segment = max(self.pending_segments, key = lambda s: s["total_frames"])
+                segment = self.get_next_segment(worker_id)
+
+                if segment is None:
+                    continue
+
                 self.assign_to_worker(worker_id, segment)
                 result[worker_id].append(segment)
 
@@ -149,7 +153,7 @@ class AdaptiveDistributor:
         if not self.state[worker_id]["active"] or not self.pending_segments:
             return None
 
-        candidates = sorted(self.pending_segments, key = lambda s: s["total_frames"], reverse = True)
+        candidates = sorted(self.pending_segments, key = lambda s: (-s["total_frames"], s["segment"]))
 
         for segment in candidates:
             if self.select_worker(segment) == worker_id:

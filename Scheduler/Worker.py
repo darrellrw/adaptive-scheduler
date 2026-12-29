@@ -1,9 +1,14 @@
 import os
+import json
 import math
+import logging
 import threading
 from collections import Counter
+from datetime import datetime
 
 import requests
+
+logger = logging.getLogger("worker_registry")
 
 def normalize_file_path(file_path):
     if file_path is None:
@@ -54,13 +59,13 @@ class WorkerProfile:
         key = (
             normalize_file_path(setting.get("file_path")),
             setting["codec"],
-            setting["preset"],
+            str(setting["preset"]),
             str(setting["crf"]),
         )
         self.benchmark[key] = benchmark
 
     def get_matching_benchmarks(self, codec, preset, crf, file_path = None):
-        setting = (codec, preset, str(crf))
+        setting = (codec, str(preset), str(crf))
         file_path = normalize_file_path(file_path)
 
         return {
@@ -70,6 +75,7 @@ class WorkerProfile:
         }
 
     def get_benchmark(self, codec, preset, crf, file_path = None):
+        preset = str(preset)
         matches = self.get_matching_benchmarks(codec, preset, crf, file_path)
 
         if not matches:
@@ -162,9 +168,113 @@ class WorkerConflictError(ValueError):
         super().__init__("; ".join(parts))
 
 class WorkerRegistry:
-    def __init__(self):
+    def __init__(self, storage_path = None):
         self.workers = {}
+        self.saved_workers = {}
+        self.saved_benchmarks = {}
+        self.storage_path = storage_path
         self.lock = threading.RLock()
+
+        if self.storage_path:
+            self.load()
+
+    def _attach_saved_benchmarks(self, worker):
+        for benchmark in self.saved_benchmarks.get(worker.id, {}).values():
+            worker.add_benchmark(benchmark)
+
+    def _sync_worker_cache(self, worker):
+        self.saved_workers[worker.id] = {
+            "address": worker.address,
+            "port": int(worker.port),
+        }
+        self.saved_benchmarks[worker.id] = dict(worker.benchmark)
+
+    def save(self):
+        if not self.storage_path:
+            return
+
+        with self.lock:
+            worker_ids = sorted(set(self.saved_workers) | set(self.saved_benchmarks) | set(self.workers))
+            payload = {
+                "version": 1,
+                "updated_at": datetime.now().isoformat(timespec = "seconds"),
+                "workers": {},
+            }
+
+            for worker_id in worker_ids:
+                if worker_id in self.workers:
+                    worker = self.workers[worker_id]
+                    meta = {"address": worker.address, "port": int(worker.port)}
+                    benchmarks = list(worker.benchmark.values())
+                else:
+                    meta = self.saved_workers.get(worker_id, {})
+                    benchmarks = list(self.saved_benchmarks.get(worker_id, {}).values())
+
+                payload["workers"][worker_id] = {
+                    "address": meta.get("address"),
+                    "port": meta.get("port"),
+                    "benchmarks": benchmarks,
+                }
+
+            target_path = os.path.abspath(self.storage_path)
+            parent = os.path.dirname(target_path)
+
+            if parent:
+                os.makedirs(parent, exist_ok = True)
+
+            temp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+
+            try:
+                with open(temp_path, "w", encoding = "utf-8") as f:
+                    json.dump(payload, f, indent = 2, default = str)
+
+                os.replace(temp_path, target_path)
+            except OSError as e:
+                logger.error("Gagal menyimpan benchmark ke %s: %s", target_path, e)
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+
+    def load(self):
+        if not self.storage_path or not os.path.isfile(self.storage_path):
+            return 0
+
+        try:
+            with open(self.storage_path, "r", encoding = "utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.warning("Gagal membaca file benchmark %s: %s", self.storage_path, e)
+            return 0
+
+        workers_data = payload.get("workers", {})
+        loaded_count = 0
+
+        with self.lock:
+            for worker_id, entry in workers_data.items():
+                if entry.get("address") is not None and entry.get("port") is not None:
+                    self.saved_workers[worker_id] = {
+                        "address": entry["address"],
+                        "port": int(entry["port"]),
+                    }
+
+                temp_profile = WorkerProfile(worker_id, entry.get("address", ""), entry.get("port", 0))
+
+                for benchmark in entry.get("benchmarks", []):
+                    try:
+                        temp_profile.add_benchmark(benchmark)
+                        loaded_count += 1
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
+                self.saved_benchmarks[worker_id] = dict(temp_profile.benchmark)
+
+                if worker_id in self.workers:
+                    self._attach_saved_benchmarks(self.workers[worker_id])
+
+        logger.info("Loaded %d saved benchmark(s) for %d worker(s) from %s", loaded_count, len(workers_data), self.storage_path)
+        return loaded_count
 
     def add_worker(self, id, address, port):
         with self.lock:
@@ -172,7 +282,10 @@ class WorkerRegistry:
                 raise ValueError(f"Worker with ID {id} already exists.")
 
             worker = WorkerProfile(id, address, port)
+            self._attach_saved_benchmarks(worker)
             self.workers[id] = worker
+            self._sync_worker_cache(worker)
+            self.save()
             return worker
 
     def add_workers(self, items):
@@ -189,17 +302,122 @@ class WorkerRegistry:
 
             for item in items:
                 worker = WorkerProfile(item["id"], item["address"], item["port"])
+                self._attach_saved_benchmarks(worker)
                 self.workers[worker.id] = worker
+                self._sync_worker_cache(worker)
                 added.append(worker)
 
+            self.save()
             return added
+
+    def update_worker(self, id, address, port):
+        with self.lock:
+            if id not in self.workers:
+                raise ValueError(f"Worker with ID {id} does not exist.")
+
+            worker = self.workers[id]
+            worker.address = address
+            worker.port = int(port)
+            self._sync_worker_cache(worker)
+            self.save()
+            return worker
+
+    def restore_workers(self, worker_ids = None):
+        with self.lock:
+            candidates = sorted(self.saved_workers) if worker_ids is None else list(worker_ids)
+            restored = []
+            already_registered = []
+            missing = []
+
+            for worker_id in candidates:
+                if worker_id in self.workers:
+                    already_registered.append(worker_id)
+                    continue
+
+                meta = self.saved_workers.get(worker_id)
+
+                if not meta or not meta.get("address") or not meta.get("port"):
+                    missing.append(worker_id)
+                    continue
+
+                worker = WorkerProfile(worker_id, meta["address"], meta["port"])
+                self._attach_saved_benchmarks(worker)
+                self.workers[worker_id] = worker
+                restored.append(worker)
+
+            return restored, already_registered, missing
+
+    def clear_benchmarks(self, worker_id = None, codec = None, preset = None, crf = None):
+        preset_str = str(preset) if preset is not None else None
+        crf_str = str(crf) if crf is not None else None
+
+        def matches(key):
+            _, k_codec, k_preset, k_crf = key
+            if codec is not None and k_codec != codec:
+                return False
+            if preset_str is not None and k_preset != preset_str:
+                return False
+            if crf_str is not None and k_crf != crf_str:
+                return False
+            return True
+
+        removed = 0
+
+        with self.lock:
+            targets = [worker_id] if worker_id is not None else sorted(set(self.workers) | set(self.saved_benchmarks))
+
+            for wid in targets:
+                if wid in self.workers:
+                    keys = [k for k in self.workers[wid].benchmark if matches(k)]
+                    for k in keys:
+                        del self.workers[wid].benchmark[k]
+                    removed += len(keys)
+                    self.saved_benchmarks[wid] = dict(self.workers[wid].benchmark)
+                elif wid in self.saved_benchmarks:
+                    keys = [k for k in self.saved_benchmarks[wid] if matches(k)]
+                    for k in keys:
+                        del self.saved_benchmarks[wid][k]
+                    removed += len(keys)
+
+            self.save()
+
+        return removed
+
+    def list_saved_benchmarks(self, worker_id = None):
+        with self.lock:
+            targets = [worker_id] if worker_id is not None else sorted(set(self.saved_workers) | set(self.saved_benchmarks) | set(self.workers))
+            result = {}
+
+            for wid in targets:
+                if wid in self.workers:
+                    profile = self.workers[wid]
+                    registered = True
+                else:
+                    meta = self.saved_workers.get(wid, {})
+                    profile = WorkerProfile(wid, meta.get("address"), meta.get("port"))
+                    for benchmark in self.saved_benchmarks.get(wid, {}).values():
+                        profile.add_benchmark(benchmark)
+                    registered = False
+
+                result[wid] = {
+                    "registered": registered,
+                    "address": profile.address,
+                    "port": profile.port,
+                    "benchmarks": profile.list_benchmarks(),
+                    "merged_benchmarks": profile.list_merged_benchmarks(),
+                }
+
+            return result
 
     def remove_worker(self, id):
         with self.lock:
             if id not in self.workers:
                 raise ValueError(f"Worker with ID {id} does not exist.")
 
-            return self.workers.pop(id)
+            worker = self.workers.pop(id)
+            self._sync_worker_cache(worker)
+            self.save()
+            return worker
 
     def get_worker(self, id):
         with self.lock:
@@ -216,6 +434,7 @@ class WorkerRegistry:
         if repeat < 3:
             raise ValueError("repeat must be at least 3 for benchmarking.")
 
+        preset = str(preset)
         worker = self.get_worker(id)
         url = f"http://{worker.address}:{worker.port}/benchmark"
         response = requests.post(url, json = {
@@ -231,7 +450,12 @@ class WorkerRegistry:
         benchmark_result = response.json()
 
         benchmark_result["setting"]["file_path"] = normalize_file_path(video_path)
-        worker.add_benchmark(benchmark_result)
+        benchmark_result["setting"]["preset"] = preset
+
+        with self.lock:
+            worker.add_benchmark(benchmark_result)
+            self._sync_worker_cache(worker)
+            self.save()
 
         if print_info:
             print(f"\nBenchmarking completed for worker {id} with file: {video_path}, codec: {codec}, preset: {preset}, crf: {crf}")
@@ -244,6 +468,7 @@ class WorkerRegistry:
         return benchmark_result
 
     def benchmark_worker_dummy(self, id, codec = "libx264", preset = "fast", crf = 24, avg_fps = 30.0, stddev_fps = 2.0, total_runs = 3, file_path = None, print_info = False):
+        preset = str(preset)
         worker = self.get_worker(id)
         dummy_benchmark = {
             "setting": {
@@ -264,5 +489,9 @@ class WorkerRegistry:
             print(f"Average encoding FPS: {avg_fps} fps")
             print(f"Encoding FPS stddev: {stddev_fps} fps")
 
-        worker.add_benchmark(dummy_benchmark)
+        with self.lock:
+            worker.add_benchmark(dummy_benchmark)
+            self._sync_worker_cache(worker)
+            self.save()
+
         return dummy_benchmark

@@ -2,12 +2,13 @@ import os
 import time
 import asyncio
 import threading
+from typing import Union
 
 import uvicorn
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from Scheduler import (
     Benchmark,
@@ -67,10 +68,15 @@ def wait_if_down():
 class BenchmarkRequest(BaseModel):
     video_path: str
     codec: str = "libx264"
-    preset: str = "fast"
+    preset: Union[str, int] = "fast"
     crf: int = 24
     repeat: int = 3
     delay: float = 1
+
+    @field_validator("preset", mode = "after")
+    @classmethod
+    def normalize_preset(cls, value):
+        return str(value)
 
 class Segment(BaseModel):
     segment: int
@@ -85,8 +91,13 @@ class EncodeRequest(BaseModel):
     video_path: str
     segment: Segment
     codec: str = "libx264"
-    preset: str = "fast"
+    preset: Union[str, int] = "fast"
     crf: int = 24
+
+    @field_validator("preset", mode = "after")
+    @classmethod
+    def normalize_preset(cls, value):
+        return str(value)
 
 def get_video_path(video_path):
     try:

@@ -1,7 +1,9 @@
 import os
+import sys
 import time
 import json
 import uuid
+import shutil
 import threading
 import subprocess
 import statistics
@@ -53,6 +55,12 @@ def get_available_cores():
 def get_ffmpeg_cores(count = FFMPEG_CORES):
     if count <= 0:
         return []
+
+    if sys.platform == "win32" or shutil.which(TASKSET_PATH) is None:
+        raise RuntimeError(
+            f"FFMPEG_CORES={count} membutuhkan '{TASKSET_PATH}' yang tidak ditemukan di sistem ini. "
+            f"Set FFMPEG_CORES=0 jika berjalan di Windows atau tanpa taskset."
+        )
 
     available = get_available_cores()
 
@@ -133,7 +141,23 @@ class VideoInformation:
         codec = stream.get("codec_name", "unknown")
         width = stream.get("width", 0)
         height = stream.get("height", 0)
-        total_frames = int(stream.get("nb_frames", 0))
+        raw_frames = stream.get("nb_frames")
+        total_frames = int(raw_frames) if raw_frames and str(raw_frames).isdigit() else 0
+
+        if total_frames <= 0:
+            count_command = [
+                self.ffprobe_path,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-count_packets",
+                "-show_entries", "stream=nb_read_packets",
+                "-of", "json",
+                self.input_path
+            ]
+            count_info = json.loads(self.run_command(count_command, "ffprobe"))
+            count_stream = count_info.get("streams", [{}])[0]
+            raw_packets = count_stream.get("nb_read_packets")
+            total_frames = int(raw_packets) if raw_packets and str(raw_packets).isdigit() else 0
 
         frame_rate = stream.get("r_frame_rate", "0/1").split('/')
         frame_rate = float(frame_rate[0]) / float(frame_rate[1]) if len(frame_rate) == 2 and float(frame_rate[1]) != 0 else float(frame_rate[0])
@@ -266,7 +290,11 @@ class Benchmark:
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
         self.print_info = print_info
-        self.video_info = VideoInformation(video_path, output_dir, ffmpeg_path, ffprobe_path, print_info = print_info).get_video_information()
+        info = VideoInformation(video_path, output_dir, ffmpeg_path, ffprobe_path, print_info = print_info)
+        self.video_info = {
+            "video_info": info.video_info(),
+            "color_space": info.color_space(),
+        }
 
     def run_command(self, command, tool):
         try:
@@ -286,30 +314,37 @@ class Benchmark:
         if delay < 0:
             raise ValueError("delay must not be negative.")
 
+        total_frames = self.video_info["video_info"]["total_frames"]
+
+        if total_frames <= 0:
+            raise RuntimeError("Could not determine total frames for benchmark video.")
+
         results = []
 
         try:
             for i in range(repeat):
                 command = [
                     self.ffmpeg_path,
-                    "-hide_banner", "-nostats",
+                    "-hide_banner", "-nostats", "-loglevel", "error",
                     "-i", self.video_path,
+                    "-map", "0:v:0",
                     "-c:v", codec,
-                    "-preset", preset,
+                    "-preset", str(preset),
                     "-crf", str(crf),
+                    "-an",
                     "-f", "null",
                     "-"
                 ]
 
-                start_time = time.time()
+                start_time = time.perf_counter()
                 self.run_command(command, "ffmpeg")
-                end_time = time.time()
+                end_time = time.perf_counter()
 
                 encoding_time = end_time - start_time
                 results.append({
                     "run": i + 1,
                     "encoding_time": encoding_time,
-                    "encoding_fps": self.video_info["video_info"]["total_frames"] / encoding_time if encoding_time > 0 else float('inf'),
+                    "encoding_fps": total_frames / encoding_time if encoding_time > 0 else float('inf'),
                 })
 
                 if i < repeat - 1:
@@ -402,7 +437,7 @@ class SegmentEncoding:
             "-map", "0:v:0",
             "-frames:v", str(segment["total_frames"]),
             "-c:v", codec,
-            "-preset", preset,
+            "-preset", str(preset),
             "-crf", str(crf),
             output_path,
         ]
@@ -442,7 +477,10 @@ class SegmentEncoding:
             os.replace(temp_path, output_path)
         finally:
             if os.path.exists(temp_path):
-                os.remove(temp_path)
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
         encoding_fps = segment["total_frames"] / encoding_time
 
@@ -490,7 +528,7 @@ class CombineSegments:
 
         with open(list_path, "w", encoding = "utf-8") as f:
             for path in files:
-                escaped = os.path.abspath(path).replace("'", "'\\''")
+                escaped = os.path.abspath(path).replace("\\", "/").replace("'", "'\\''")
                 f.write(f"file '{escaped}'\n")
 
         command = [

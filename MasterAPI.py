@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import random
+import shutil
 import logging
 import threading
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ import requests
 import uvicorn
 
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from Scheduler import (
     VideoInformation,
@@ -44,6 +45,7 @@ HEARTBEAT_MISSES = int(os.environ.get("HEARTBEAT_MISSES", "3"))
 POLL_INTERVAL = 0.5
 BENCHMARK_TIMEOUT = float(os.environ.get("BENCHMARK_TIMEOUT", "1800"))
 MASTER_LOG_DIR = os.environ.get("MASTER_LOG_DIR", "logs/")
+BENCHMARK_FILE = os.environ.get("BENCHMARK_FILE") or os.path.join(MASTER_LOG_DIR, "benchmarks.json")
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "output/")
 SHARE_DIR = os.environ.get("SHARE_DIR", ".")
 
@@ -54,7 +56,7 @@ logger = logging.getLogger("master")
 
 app = FastAPI(title = "Master API")
 
-registry = WorkerRegistry()
+registry = WorkerRegistry(storage_path = BENCHMARK_FILE)
 jobs = {}
 jobs_lock = threading.Lock()
 control_lock = threading.Lock()
@@ -86,13 +88,22 @@ class WorkerCreate(BaseModel):
     address: str = Field(min_length = 1)
     port: int = Field(ge = 1, le = 65535)
 
+class WorkerUpdate(BaseModel):
+    address: str = Field(min_length = 1)
+    port: int = Field(ge = 1, le = 65535)
+
 class BenchmarkRequest(BaseModel):
     video_path: str = Field(min_length = 1)
     codec: str = "libx264"
-    preset: str = "fast"
+    preset: Union[str, int] = "fast"
     crf: int = 24
     repeat: int = Field(3, ge = 3)
     delay: float = Field(1, ge = 0)
+
+    @field_validator("preset", mode = "after")
+    @classmethod
+    def normalize_preset(cls, value):
+        return str(value)
 
 class FaultConfig(BaseModel):
     worker: str = Field(min_length = 1)
@@ -103,11 +114,16 @@ class JobCreate(BaseModel):
     video_path: str
     scheduler: str = "adaptive"
     codec: str = "libx264"
-    preset: str = "fast"
+    preset: Union[str, int] = "fast"
     crf: int = 24
     initial_size: int = 1
     max_retries: int = 3
     fault: Optional[FaultConfig] = None
+
+    @field_validator("preset", mode = "after")
+    @classmethod
+    def normalize_preset(cls, value):
+        return str(value)
 
 class EncoderConfig(BaseModel):
     label: Optional[str] = None
@@ -482,6 +498,9 @@ def heartbeat_loop(job, worker_id):
                 return
 
         health = ping_worker(worker.address, worker.port)
+
+        if job.stop_event.is_set():
+            return
 
         if health.get("status") == "ok":
             misses = 0
@@ -859,7 +878,7 @@ def run_benchmark(worker_id, req):
         raise HTTPException(status_code = 502, detail = f"Worker {worker_id} unreachable: {e}")
 
 def benchmark_key(req):
-    return (normalize_file_path(req.video_path), req.codec, req.preset, str(req.crf))
+    return (normalize_file_path(req.video_path), req.codec, str(req.preset), str(req.crf))
 
 def summarize_benchmark(result):
     return {"setting": result["setting"], "benchmark_summary": result["benchmark_summary"]}
@@ -895,7 +914,48 @@ def add_worker(request: WorkerCreate):
     except ValueError as e:
         raise HTTPException(status_code = 409, detail = str(e))
 
-    return {"id": worker.id, "address": worker.address, "port": worker.port}
+    return {
+        "id": worker.id,
+        "address": worker.address,
+        "port": worker.port,
+        "restored_benchmarks": len(worker.benchmark),
+    }
+
+@app.post("/workers/restore")
+def restore_workers(check_health: bool = False):
+    with registry.lock:
+        saved = dict(registry.saved_workers)
+
+    if not saved:
+        return {"total": 0, "restored": [], "already_registered": [], "skipped_unhealthy": []}
+
+    targets = []
+    skipped_unhealthy = []
+
+    for worker_id, meta in sorted(saved.items()):
+        if worker_id in registry.workers:
+            targets.append(worker_id)
+            continue
+
+        if check_health:
+            health = ping_worker(meta["address"], meta["port"])
+            if health.get("status") != "ok":
+                skipped_unhealthy.append({"id": worker_id, "address": meta["address"], "port": meta["port"], "health": health})
+                continue
+
+        targets.append(worker_id)
+
+    restored, already_registered, _ = registry.restore_workers(targets)
+
+    return {
+        "total": len(restored),
+        "restored": [
+            {"id": w.id, "address": w.address, "port": w.port, "restored_benchmarks": len(w.benchmark)}
+            for w in restored
+        ],
+        "already_registered": already_registered,
+        "skipped_unhealthy": skipped_unhealthy,
+    }
 
 @app.post("/workers/batch", status_code = 201)
 def add_workers_batch(request: list[WorkerCreate], check_health: bool = False):
@@ -928,7 +988,24 @@ def add_workers_batch(request: list[WorkerCreate], check_health: bool = False):
 
     return {
         "total": len(workers),
-        "added": [{"id": w.id, "address": w.address, "port": w.port} for w in workers],
+        "added": [
+            {"id": w.id, "address": w.address, "port": w.port, "restored_benchmarks": len(w.benchmark)}
+            for w in workers
+        ],
+    }
+
+@app.put("/workers/{worker_id}")
+def update_worker(worker_id: str, request: WorkerUpdate):
+    try:
+        worker = registry.update_worker(worker_id, request.address, request.port)
+    except ValueError as e:
+        raise HTTPException(status_code = 404, detail = str(e))
+
+    return {
+        "id": worker.id,
+        "address": worker.address,
+        "port": worker.port,
+        "benchmarks": len(worker.benchmark),
     }
 
 @app.delete("/workers/{worker_id}")
@@ -939,6 +1016,23 @@ def remove_worker(worker_id: str):
         raise HTTPException(status_code = 404, detail = str(e))
 
     return {"removed": worker_id}
+
+@app.get("/benchmarks")
+def list_saved_benchmarks(worker_id: Optional[str] = None):
+    return {
+        "storage_path": BENCHMARK_FILE,
+        "workers": registry.list_saved_benchmarks(worker_id),
+    }
+
+@app.delete("/benchmarks")
+def clear_all_benchmarks(codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
+    removed = registry.clear_benchmarks(codec = codec, preset = preset, crf = crf)
+    return {"removed": removed, "storage_path": BENCHMARK_FILE}
+
+@app.delete("/workers/{worker_id}/benchmarks")
+def clear_worker_benchmarks(worker_id: str, codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
+    removed = registry.clear_benchmarks(worker_id = worker_id, codec = codec, preset = preset, crf = crf)
+    return {"worker_id": worker_id, "removed": removed, "storage_path": BENCHMARK_FILE}
 
 @app.post("/workers/{worker_id}/benchmark")
 def benchmark_worker(worker_id: str, request: BenchmarkRequest):
@@ -1244,7 +1338,12 @@ def is_valid_run(row, fault):
     if fault is None:
         return row.get("failures") == 0
 
-    return row.get("fault_status") == "injected" and row.get("failures") == 1 and row.get("failed_workers") == [fault.worker]
+    failed_workers = row.get("failed_workers")
+
+    if isinstance(failed_workers, str):
+        failed_workers = json.loads(failed_workers)
+
+    return row.get("fault_status") == "injected" and row.get("failures") == 1 and failed_workers == [fault.worker]
 
 def wait_workers_healthy(experiment, timeout):
     deadline = time.time() + timeout
@@ -1442,7 +1541,8 @@ def benchmark_worker_items(experiment, worker_id, items):
             row.update(status = "skipped_existing", duration = 0.0)
         else:
             if index > 0 and request.benchmark_cooldown > 0:
-                experiment.cancel_event.wait(request.benchmark_cooldown)
+                if experiment.cancel_event.wait(request.benchmark_cooldown):
+                    return
 
             with experiment.lock:
                 experiment.current = {"phase": "benchmark", **row}
@@ -1520,12 +1620,15 @@ def remove_job_output(job):
     output_file = (job.merge or {}).get("output_file")
 
     if output_file and os.path.isfile(output_file):
-        os.remove(output_file)
+        try:
+            os.remove(output_file)
+        except OSError:
+            pass
 
-    try:
-        os.rmdir(os.path.join(RESULT_DIR, job.job_id))
-    except OSError:
-        pass
+    job_dir = os.path.join(RESULT_DIR, job.job_id)
+
+    if os.path.isdir(job_dir):
+        shutil.rmtree(job_dir, ignore_errors = True)
 
 def run_scheduler_phase(experiment):
     request = experiment.request
@@ -1614,7 +1717,7 @@ def run_scheduler_phase(experiment):
             attempts = summary["attempts"],
             completed_segments = summary["completed_segments"],
             failures = len(job.failures),
-            failed_workers = [f["worker_id"] for f in job.failures],
+            failed_workers = json.dumps([f["worker_id"] for f in job.failures]),
             output_size_bytes = output_size,
             worker_frames = json.dumps({w: v["frames"] for w, v in summary["workers"].items()}),
             worker_utilization = json.dumps({w: v["utilization"] for w, v in summary["workers"].items()}),
