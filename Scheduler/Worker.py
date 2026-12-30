@@ -16,6 +16,44 @@ def normalize_file_path(file_path):
 
     return os.path.normpath(str(file_path)).replace("\\", "/")
 
+def normalize_input_codec(codec):
+    if codec is None:
+        return None
+
+    value = str(codec).strip().lower()
+
+    if not value or value == "unknown":
+        return None
+
+    aliases = {
+        "libx264": "h264",
+        "avc": "h264",
+        "x264": "h264",
+        "libx265": "hevc",
+        "h265": "hevc",
+        "x265": "hevc",
+        "libsvtav1": "av1",
+        "svtav1": "av1",
+    }
+    return aliases.get(value, value)
+
+def extract_input_codec(benchmark):
+    setting = benchmark.get("setting", {})
+    codec = normalize_input_codec(setting.get("input_codec"))
+
+    if codec is not None:
+        return codec
+
+    video_info = benchmark.get("video_info", {})
+
+    if isinstance(video_info, dict):
+        inner = video_info.get("video_info", video_info)
+
+        if isinstance(inner, dict):
+            return normalize_input_codec(inner.get("codec"))
+
+    return None
+
 def merge_summaries(summaries):
     entries = [
         (
@@ -56,6 +94,11 @@ class WorkerProfile:
 
     def add_benchmark(self, benchmark):
         setting = benchmark["setting"]
+        input_codec = extract_input_codec(benchmark)
+
+        if input_codec is not None:
+            setting["input_codec"] = input_codec
+
         key = (
             normalize_file_path(setting.get("file_path")),
             setting["codec"],
@@ -64,26 +107,36 @@ class WorkerProfile:
         )
         self.benchmark[key] = benchmark
 
-    def get_matching_benchmarks(self, codec, preset, crf, file_path = None):
+    def get_matching_benchmarks(self, codec, preset, crf, file_path = None, input_codec = None):
         setting = (codec, str(preset), str(crf))
         file_path = normalize_file_path(file_path)
+        target_input = normalize_input_codec(input_codec)
 
         return {
             key: benchmark
             for key, benchmark in self.benchmark.items()
-            if key[1:] == setting and (file_path is None or key[0] == file_path)
+            if key[1:] == setting
+            and (file_path is None or key[0] == file_path)
+            and (target_input is None or extract_input_codec(benchmark) == target_input)
         }
 
-    def get_benchmark(self, codec, preset, crf, file_path = None):
+    def get_benchmark(self, codec, preset, crf, file_path = None, input_codec = None):
         preset = str(preset)
-        matches = self.get_matching_benchmarks(codec, preset, crf, file_path)
+        target_input = normalize_input_codec(input_codec)
+        matches = self.get_matching_benchmarks(codec, preset, crf, file_path, input_codec = target_input)
 
         if not matches:
-            where = f", file_path: {file_path}" if file_path is not None else ""
-            raise ValueError(f"No benchmark found for codec: {codec}, preset: {preset}, crf: {crf}{where}")
+            parts = []
+            if target_input is not None:
+                parts.append(f"input_codec: {target_input}")
+            parts.append(f"codec: {codec}, preset: {preset}, crf: {crf}")
+            if file_path is not None:
+                parts.append(f"file_path: {file_path}")
+            raise ValueError(f"No benchmark found for {', '.join(parts)}")
 
         return {
             "setting": {
+                "input_codec": target_input,
                 "codec": codec,
                 "preset": preset,
                 "crf": crf,
@@ -92,25 +145,25 @@ class WorkerProfile:
             "benchmark_summary": merge_summaries([b["benchmark_summary"] for b in matches.values()]),
         }
 
-    def has_benchmark(self, codec, preset, crf, file_path = None):
-        return bool(self.get_matching_benchmarks(codec, preset, crf, file_path))
+    def has_benchmark(self, codec, preset, crf, file_path = None, input_codec = None):
+        return bool(self.get_matching_benchmarks(codec, preset, crf, file_path, input_codec = input_codec))
 
-    def get_fps(self, codec, preset, crf, file_path = None):
-        return self.get_benchmark(codec, preset, crf, file_path)["benchmark_summary"]["average_encoding_fps"]
+    def get_fps(self, codec, preset, crf, file_path = None, input_codec = None):
+        return self.get_benchmark(codec, preset, crf, file_path, input_codec = input_codec)["benchmark_summary"]["average_encoding_fps"]
 
-    def get_fps_stddev(self, codec, preset, crf, file_path = None):
-        return self.get_benchmark(codec, preset, crf, file_path)["benchmark_summary"]["stddev_encoding_fps"]
+    def get_fps_stddev(self, codec, preset, crf, file_path = None, input_codec = None):
+        return self.get_benchmark(codec, preset, crf, file_path, input_codec = input_codec)["benchmark_summary"]["stddev_encoding_fps"]
 
-    def get_sample_count(self, codec, preset, crf, file_path = None):
-        return self.get_benchmark(codec, preset, crf, file_path)["benchmark_summary"]["total_runs"]
+    def get_sample_count(self, codec, preset, crf, file_path = None, input_codec = None):
+        return self.get_benchmark(codec, preset, crf, file_path, input_codec = input_codec)["benchmark_summary"]["total_runs"]
 
-    def get_coefficient_of_variation(self, codec, preset, crf, file_path = None):
-        summary = self.get_benchmark(codec, preset, crf, file_path)["benchmark_summary"]
+    def get_coefficient_of_variation(self, codec, preset, crf, file_path = None, input_codec = None):
+        summary = self.get_benchmark(codec, preset, crf, file_path, input_codec = input_codec)["benchmark_summary"]
         avg_fps = summary["average_encoding_fps"]
         return summary["stddev_encoding_fps"] / avg_fps if avg_fps != 0 else float("inf")
 
-    def get_estimated_time(self, codec, preset, crf, total_frames, file_path = None):
-        summary = self.get_benchmark(codec, preset, crf, file_path)["benchmark_summary"]
+    def get_estimated_time(self, codec, preset, crf, total_frames, file_path = None, input_codec = None):
+        summary = self.get_benchmark(codec, preset, crf, file_path, input_codec = input_codec)["benchmark_summary"]
         planning_fps = summary["average_encoding_fps"] - summary["stddev_encoding_fps"]
 
         if planning_fps <= 0:
@@ -122,6 +175,7 @@ class WorkerProfile:
         return [
             {
                 "file_path": file_path,
+                "input_codec": extract_input_codec(benchmark),
                 "codec": codec,
                 "preset": preset,
                 "crf": crf,
@@ -133,18 +187,32 @@ class WorkerProfile:
         ]
 
     def list_merged_benchmarks(self):
-        settings = sorted({key[1:] for key in self.benchmark})
+        groups = sorted(
+            {(extract_input_codec(benchmark), key[1], key[2], key[3]) for key, benchmark in self.benchmark.items()},
+            key = lambda item: tuple("" if x is None else str(x) for x in item),
+        )
         result = []
 
-        for codec, preset, crf in settings:
-            benchmark = self.get_benchmark(codec, preset, crf)
-            summary = benchmark["benchmark_summary"]
+        for input_codec, codec, preset, crf in groups:
+            if input_codec is None:
+                matches = {
+                    key: benchmark
+                    for key, benchmark in self.benchmark.items()
+                    if key[1:] == (codec, preset, crf) and extract_input_codec(benchmark) is None
+                }
+                summary = merge_summaries([b["benchmark_summary"] for b in matches.values()])
+                file_paths = sorted(key[0] for key in matches if key[0] is not None)
+            else:
+                benchmark = self.get_benchmark(codec, preset, crf, input_codec = input_codec)
+                summary = benchmark["benchmark_summary"]
+                file_paths = benchmark["setting"]["file_paths"]
 
             result.append({
+                "input_codec": input_codec,
                 "codec": codec,
                 "preset": preset,
                 "crf": crf,
-                "file_paths": benchmark["setting"]["file_paths"],
+                "file_paths": file_paths,
                 "total_files": summary["total_files"],
                 "average_encoding_fps": summary["average_encoding_fps"],
                 "stddev_encoding_fps": summary["stddev_encoding_fps"],
@@ -347,12 +415,18 @@ class WorkerRegistry:
 
             return restored, already_registered, missing
 
-    def clear_benchmarks(self, worker_id = None, codec = None, preset = None, crf = None):
+    def clear_benchmarks(self, worker_id = None, codec = None, preset = None, crf = None, input_codec = None):
         preset_str = str(preset) if preset is not None else None
         crf_str = str(crf) if crf is not None else None
+        target_input = normalize_input_codec(input_codec)
 
-        def matches(key):
+        if input_codec is not None and target_input is None:
+            raise ValueError(f"Invalid input_codec: {input_codec!r}")
+
+        def matches(key, benchmark):
             _, k_codec, k_preset, k_crf = key
+            if target_input is not None and extract_input_codec(benchmark) != target_input:
+                return False
             if codec is not None and k_codec != codec:
                 return False
             if preset_str is not None and k_preset != preset_str:
@@ -368,13 +442,13 @@ class WorkerRegistry:
 
             for wid in targets:
                 if wid in self.workers:
-                    keys = [k for k in self.workers[wid].benchmark if matches(k)]
+                    keys = [k for k, b in self.workers[wid].benchmark.items() if matches(k, b)]
                     for k in keys:
                         del self.workers[wid].benchmark[k]
                     removed += len(keys)
                     self.saved_benchmarks[wid] = dict(self.workers[wid].benchmark)
                 elif wid in self.saved_benchmarks:
-                    keys = [k for k in self.saved_benchmarks[wid] if matches(k)]
+                    keys = [k for k, b in self.saved_benchmarks[wid].items() if matches(k, b)]
                     for k in keys:
                         del self.saved_benchmarks[wid][k]
                     removed += len(keys)
@@ -451,6 +525,9 @@ class WorkerRegistry:
 
         benchmark_result["setting"]["file_path"] = normalize_file_path(video_path)
         benchmark_result["setting"]["preset"] = preset
+        input_codec = extract_input_codec(benchmark_result)
+        if input_codec is not None:
+            benchmark_result["setting"]["input_codec"] = input_codec
 
         with self.lock:
             worker.add_benchmark(benchmark_result)
@@ -458,20 +535,21 @@ class WorkerRegistry:
             self.save()
 
         if print_info:
-            print(f"\nBenchmarking completed for worker {id} with file: {video_path}, codec: {codec}, preset: {preset}, crf: {crf}")
+            print(f"\nBenchmarking completed for worker {id} with file: {video_path}, input_codec: {input_codec}, codec: {codec}, preset: {preset}, crf: {crf}")
             print(f"Average encoding FPS: {benchmark_result['benchmark_summary']['average_encoding_fps']} fps")
             print(f"Encoding FPS stddev: {benchmark_result['benchmark_summary']['stddev_encoding_fps']} fps")
 
-            merged = worker.get_benchmark(codec, preset, crf)["benchmark_summary"]
+            merged = worker.get_benchmark(codec, preset, crf, input_codec = input_codec)["benchmark_summary"]
             print(f"Merged over {merged['total_files']} file(s): {merged['average_encoding_fps']} ± {merged['stddev_encoding_fps']} fps ({merged['total_runs']} runs)")
 
         return benchmark_result
 
-    def benchmark_worker_dummy(self, id, codec = "libx264", preset = "fast", crf = 24, avg_fps = 30.0, stddev_fps = 2.0, total_runs = 3, file_path = None, print_info = False):
+    def benchmark_worker_dummy(self, id, codec = "libx264", preset = "fast", crf = 24, avg_fps = 30.0, stddev_fps = 2.0, total_runs = 3, file_path = None, input_codec = None, print_info = False):
         preset = str(preset)
         worker = self.get_worker(id)
         dummy_benchmark = {
             "setting": {
+                "input_codec": normalize_input_codec(input_codec),
                 "codec": codec,
                 "preset": preset,
                 "crf": crf,

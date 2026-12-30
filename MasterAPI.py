@@ -283,28 +283,37 @@ def write_log_files(name, payload):
 
 def snapshot_worker_benchmarks(workers, distributor, codec, preset, crf):
     snapshot = {}
+    input_codec = getattr(distributor, "input_codec", None)
 
-    for worker_id, worker in workers.items():
-        state = distributor.state.get(worker_id, {})
-        per_file = [
-            b for b in worker.list_benchmarks()
-            if b["codec"] == codec and b["preset"] == preset and str(b["crf"]) == str(crf)
-        ]
+    with registry.lock:
+        for worker_id, worker in workers.items():
+            state = distributor.state.get(worker_id, {})
+            per_file = [
+                b for b in worker.list_benchmarks()
+                if b["codec"] == codec
+                and str(b["preset"]) == str(preset)
+                and str(b["crf"]) == str(crf)
+                and (input_codec is None or b.get("input_codec") == input_codec)
+            ]
 
-        snapshot[worker_id] = {
-            "address": worker.address,
-            "port": worker.port,
-            "setting": {"codec": codec, "preset": preset, "crf": crf},
-            "merged": worker.get_benchmark(codec, preset, crf)["benchmark_summary"] if worker.has_benchmark(codec, preset, crf) else None,
-            "per_file": per_file,
-            "initial_planning": {
-                "avg_fps": state.get("avg_fps"),
-                "stddev_fps": state.get("stddev_fps"),
-                "planning_fps": state.get("planning_fps"),
-                "sample_count": state.get("sample_count"),
-            },
-            "all_benchmarks": worker.list_benchmarks(),
-        }
+            snapshot[worker_id] = {
+                "address": worker.address,
+                "port": worker.port,
+                "setting": {"input_codec": input_codec, "codec": codec, "preset": str(preset), "crf": crf},
+                "merged": (
+                    worker.get_benchmark(codec, preset, crf, input_codec = input_codec)["benchmark_summary"]
+                    if worker.has_benchmark(codec, preset, crf, input_codec = input_codec)
+                    else None
+                ),
+                "per_file": per_file,
+                "initial_planning": {
+                    "avg_fps": state.get("avg_fps"),
+                    "stddev_fps": state.get("stddev_fps"),
+                    "planning_fps": state.get("planning_fps"),
+                    "sample_count": state.get("sample_count"),
+                },
+                "all_benchmarks": worker.list_benchmarks(),
+            }
 
     return snapshot
 
@@ -891,19 +900,19 @@ def list_schedulers():
 def list_workers(check_health: bool = False):
     result = []
 
-    for worker in registry.list_workers():
-        item = {
-            "id": worker.id,
-            "address": worker.address,
-            "port": worker.port,
-            "benchmarks": worker.list_benchmarks(),
-            "merged_benchmarks": worker.list_merged_benchmarks(),
-        }
+    with registry.lock:
+        for worker in registry.list_workers():
+            result.append({
+                "id": worker.id,
+                "address": worker.address,
+                "port": worker.port,
+                "benchmarks": worker.list_benchmarks(),
+                "merged_benchmarks": worker.list_merged_benchmarks(),
+            })
 
-        if check_health:
-            item["health"] = ping_worker(worker.address, worker.port)
-
-        result.append(item)
+    if check_health:
+        for item in result:
+            item["health"] = ping_worker(item["address"], item["port"])
 
     return result
 
@@ -925,6 +934,7 @@ def add_worker(request: WorkerCreate):
 def restore_workers(check_health: bool = False):
     with registry.lock:
         saved = dict(registry.saved_workers)
+        registered_ids = set(registry.workers)
 
     if not saved:
         return {"total": 0, "restored": [], "already_registered": [], "skipped_unhealthy": []}
@@ -933,7 +943,7 @@ def restore_workers(check_health: bool = False):
     skipped_unhealthy = []
 
     for worker_id, meta in sorted(saved.items()):
-        if worker_id in registry.workers:
+        if worker_id in registered_ids:
             targets.append(worker_id)
             continue
 
@@ -1025,13 +1035,29 @@ def list_saved_benchmarks(worker_id: Optional[str] = None):
     }
 
 @app.delete("/benchmarks")
-def clear_all_benchmarks(codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
-    removed = registry.clear_benchmarks(codec = codec, preset = preset, crf = crf)
+def clear_all_benchmarks(input_codec: Optional[str] = None, codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
+    with control_lock:
+        if get_active_experiment() or get_active_job() or benchmarking:
+            raise HTTPException(status_code = 409, detail = "Cannot clear benchmarks while a job, benchmark, or experiment is running.")
+
+        try:
+            removed = registry.clear_benchmarks(input_codec = input_codec, codec = codec, preset = preset, crf = crf)
+        except ValueError as e:
+            raise HTTPException(status_code = 400, detail = str(e))
+
     return {"removed": removed, "storage_path": BENCHMARK_FILE}
 
 @app.delete("/workers/{worker_id}/benchmarks")
-def clear_worker_benchmarks(worker_id: str, codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
-    removed = registry.clear_benchmarks(worker_id = worker_id, codec = codec, preset = preset, crf = crf)
+def clear_worker_benchmarks(worker_id: str, input_codec: Optional[str] = None, codec: Optional[str] = None, preset: Optional[str] = None, crf: Optional[int] = None):
+    with control_lock:
+        if get_active_experiment() or get_active_job() or benchmarking:
+            raise HTTPException(status_code = 409, detail = "Cannot clear benchmarks while a job, benchmark, or experiment is running.")
+
+        try:
+            removed = registry.clear_benchmarks(worker_id = worker_id, input_codec = input_codec, codec = codec, preset = preset, crf = crf)
+        except ValueError as e:
+            raise HTTPException(status_code = 400, detail = str(e))
+
     return {"worker_id": worker_id, "removed": removed, "storage_path": BENCHMARK_FILE}
 
 @app.post("/workers/{worker_id}/benchmark")
@@ -1536,8 +1562,11 @@ def benchmark_worker_items(experiment, worker_id, items):
         }
         key = (normalize_file_path(video_path), config["codec"], config["preset"], str(config["crf"]))
 
-        if request.skip_existing_benchmark and key in worker.benchmark:
-            summary = worker.benchmark[key]["benchmark_summary"]
+        with registry.lock:
+            existing_entry = worker.benchmark.get(key) if request.skip_existing_benchmark else None
+
+        if existing_entry is not None:
+            summary = existing_entry["benchmark_summary"]
             row.update(status = "skipped_existing", duration = 0.0)
         else:
             if index > 0 and request.benchmark_cooldown > 0:
@@ -1895,6 +1924,8 @@ def list_experiments():
             "name": e.request.name,
             "status": e.status,
             "phase": e.phase,
+            "benchmarks_done": len(e.benchmarks),
+            "benchmarks_total": e.benchmark_total(),
             "runs_done": len(e.runs),
             "runs_total": len(e.plan),
         }

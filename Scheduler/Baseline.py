@@ -1,10 +1,13 @@
 from collections import deque
 
+from .Worker import normalize_input_codec
+
 class BaseDistributor:
     def __init__(self, workers, video_information, codec = "libx264", preset = "fast", crf = 24, max_retries = 3):
         self.workers = workers
         self.segments = video_information["segment_splits"]
         self.video_info = video_information["video_info"]
+        self.input_codec = normalize_input_codec(self.video_info.get("codec"))
         self.codec = codec
         self.preset = preset
         self.crf = crf
@@ -15,20 +18,26 @@ class BaseDistributor:
         self.state = {}
 
         for worker in workers.list_workers():
-            if not worker.has_benchmark(codec, preset, crf):
-                raise ValueError(f"Worker {worker.id} does not have benchmark data for codec: {codec}, preset: {preset}, crf: {crf}")
+            if not worker.has_benchmark(codec, preset, crf, input_codec = self.input_codec):
+                raise ValueError(
+                    f"Worker {worker.id} does not have benchmark data for "
+                    f"input_codec: {self.input_codec}, codec: {codec}, preset: {preset}, crf: {crf}"
+                )
 
-            avg_fps = worker.get_fps(codec, preset, crf)
-            stddev_fps = worker.get_fps_stddev(codec, preset, crf)
+            avg_fps = worker.get_fps(codec, preset, crf, input_codec = self.input_codec)
+            stddev_fps = worker.get_fps_stddev(codec, preset, crf, input_codec = self.input_codec)
 
             if avg_fps <= 0:
-                raise ValueError(f"Worker {worker.id} has non-positive FPS ({avg_fps}) for codec: {codec}, preset: {preset}, crf: {crf}")
+                raise ValueError(
+                    f"Worker {worker.id} has non-positive FPS ({avg_fps}) for "
+                    f"input_codec: {self.input_codec}, codec: {codec}, preset: {preset}, crf: {crf}"
+                )
 
             self.state[worker.id] = {
                 "active": True,
                 "avg_fps": avg_fps,
                 "stddev_fps": stddev_fps,
-                "sample_count": worker.get_sample_count(codec, preset, crf),
+                "sample_count": worker.get_sample_count(codec, preset, crf, input_codec = self.input_codec),
                 "planning_fps": avg_fps,
                 "remaining_frames": 0,
                 "assigned_segments": [],
